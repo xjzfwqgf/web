@@ -4,6 +4,7 @@ import Icon from '../components/Icon.vue'
 import CoverArt from '../components/CoverArt.vue'
 import TrackRow from '../components/TrackRow.vue'
 import { fetchLyrics, fetchTracks } from '../api/music'
+import { buildNextShuffleOrder, buildShuffleOrder } from '../lib/shuffle'
 
 /* ------------------------------------------------------------------ 常量 */
 
@@ -44,6 +45,10 @@ const seeking = ref(false)
 const vol = ref(80)
 const muted = ref(false)
 const mode = ref('list')
+
+// 随机播放的「本轮顺序」：洗完一轮才重洗，避免连听十几首撞歌
+const shuffleOrder = ref([])
+const shufflePos = ref(-1)
 
 const accent = ref('#1ed760')
 const accentInk = ref('#0b0b0c')
@@ -111,6 +116,12 @@ function showToast(message) {
 
 const playerList = computed(() => tracks.value.filter((t) => t.playable && t.url))
 const playableCount = computed(() => playerList.value.length)
+
+const currentIndex = computed(() => {
+  const song = current.value
+  if (!song) return -1
+  return playerList.value.findIndex((t) => t.filename === song.filename)
+})
 
 const featured = computed(() => {
   const list = playerList.value
@@ -291,6 +302,10 @@ function bindEngine(el) {
 function onChange(e) {
   const song = e?.detail?.song || null
   current.value = song
+  if (mode.value === 'shuffle') {
+    const index = Number.isInteger(e?.detail?.index) ? e.detail.index : -1
+    syncShuffle(index)
+  }
   cur.value = 0
   dur.value = Number(song?.duration) || 0
   lyrics.value = []
@@ -352,12 +367,72 @@ function installNextMode(el) {
       return
     }
     if (mode.value === 'shuffle' && playerList.value.length > 1) {
-      let next = el.currentIndex
-      while (next === el.currentIndex) next = Math.floor(Math.random() * playerList.value.length)
-      el.playSong(next, false)
+      shuffleNext()
       return
     }
     original()
+  }
+}
+
+/* 随机播放：一轮内不重复；一轮听完后重洗，且避开上一轮最后一首。 */
+function syncShuffle(index) {
+  const n = playerList.value.length
+  if (!n) {
+    shuffleOrder.value = []
+    shufflePos.value = -1
+    return
+  }
+  const wanted = Number.isInteger(index) && index >= 0 && index < n ? index : currentIndex.value
+  if (wanted < 0) {
+    shuffleOrder.value = buildShuffleOrder(n, -1)
+    shufflePos.value = -1
+    return
+  }
+  const at = shuffleOrder.value.indexOf(wanted)
+  if (shuffleOrder.value.length !== n || at < 0) {
+    shuffleOrder.value = buildShuffleOrder(n, wanted)
+    shufflePos.value = 0
+  } else {
+    shufflePos.value = at
+  }
+}
+
+function shuffleNext() {
+  const el = mp.value
+  const n = playerList.value.length
+  if (!el || !n) return
+  const index = currentIndex.value
+  if (index < 0) {
+    if (shuffleOrder.value.length !== n) syncShuffle(0)
+    shufflePos.value = 0
+    el.playSong(shuffleOrder.value[0], false)
+    return
+  }
+  if (shuffleOrder.value.length !== n) syncShuffle(index)
+  if (shufflePos.value + 1 >= n) {
+    shuffleOrder.value = buildNextShuffleOrder(n, index)
+    shufflePos.value = 0
+    el.playSong(shuffleOrder.value[0], false)
+    return
+  }
+  shufflePos.value += 1
+  el.playSong(shuffleOrder.value[shufflePos.value], false)
+}
+
+function shufflePrev() {
+  const el = mp.value
+  const n = playerList.value.length
+  if (!el || !n) return
+  if (shuffleOrder.value.length !== n) syncShuffle(currentIndex.value)
+  if (shufflePos.value > 0) {
+    shufflePos.value -= 1
+    el.playSong(shuffleOrder.value[shufflePos.value], false)
+    return
+  }
+  try {
+    el.audio.currentTime = 0
+  } catch {
+    /* 元数据未就绪 */
   }
 }
 
@@ -446,16 +521,7 @@ function playArtist(artist) {
 }
 
 function next() {
-  const el = mp.value
-  if (!el) return
-  if (mode.value === 'shuffle' && playerList.value.length > 1) {
-    let i = el.currentIndex
-    while (i === el.currentIndex) i = Math.floor(Math.random() * playerList.value.length)
-    el.playSong(i, false)
-    return
-  }
-  if (typeof el.__origNext === 'function') el.__origNext()
-  else el.nextSong()
+  mp.value?.nextSong()
 }
 
 function prev() {
@@ -465,6 +531,10 @@ function prev() {
     el.audio.currentTime = 0
     return
   }
+  if (mode.value === 'shuffle') {
+    shufflePrev()
+    return
+  }
   el.prevSong()
 }
 
@@ -472,6 +542,11 @@ function cycleMode() {
   const order = ['list', 'single', 'shuffle']
   mode.value = order[(order.indexOf(mode.value) + 1) % order.length]
   localStorage.setItem(STORE_MODE, mode.value)
+  if (mode.value === 'shuffle') {
+    syncShuffle(currentIndex.value)
+    showToast('随机播放 · 本轮不重复')
+    return
+  }
   showToast(modeLabel.value)
 }
 
